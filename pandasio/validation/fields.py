@@ -1,5 +1,6 @@
 import warnings
 
+import numpy as np
 import pandas as pd
 
 from rest_framework import serializers
@@ -31,8 +32,8 @@ class NotProvided(object):
 class Field(serializers.Field):
 
     default_error_messages = {
-        "required": "Required field “{field}” is missing from the data.",
-        "null": "Field “{field}” is NULL. This field is required and cannot be NULL.",
+        "required": "Required field “{field}” is missing in the data.",
+        "null": "Required field “{field}” is NULL.",
     }
 
     def __init__(self, *args, **kwargs):
@@ -41,7 +42,7 @@ class Field(serializers.Field):
         assert self.allow_null or self.replace_null is None, NOT_ALLOW_NULL_REPLACE_NULL
 
         self.error_manager = errors.FieldValidationErrorManager()
-        self._errors = set()
+        self._errors = []
 
     @property
     def field_name(self):
@@ -69,7 +70,7 @@ class Field(serializers.Field):
             kwargs.setdefault("field", self.field_name)
             msg = template.format(**kwargs)
 
-        self._errors.add(msg) if isinstance(self._errors, set) else self._errors.append(msg)
+        self._errors.append(msg)
 
     def get_validator_message(self, validator, fallback):
         code = getattr(validator, "code", None)
@@ -178,7 +179,7 @@ class Field(serializers.Field):
                 if exc is not None:
                     self.error_manager.log_validator_error(validator=validator, s=value)
                     value = validator.get_valid_data(value)
-                    self._errors.add(self.get_validator_message(validator, fallback))
+                    self._errors.append(self.get_validator_message(validator, fallback))
 
         return value
 
@@ -200,16 +201,10 @@ class _UnvalidatedField(Field):
 class IntegerField(Field):
 
     default_error_messages = {
-        "invalid": (
-            "Field “{field}” must contain a whole number (e.g. 5, 120). "
-            "Decimals, text and other characters are not allowed."
-        ),
-        "max_value": "Field “{field}” value is too large. Maximum allowed value: {max_value}.",
-        "min_value": "Field “{field}” value is too small. Minimum allowed value: {min_value}.",
-        "overflow": (
-            "Field “{field}” contains a number too large to process. "
-            "Check the values for extra digits or errors."
-        ),
+        "invalid": "Field “{field}” must be an integer, but contains decimals, text or other characters.",
+        "max_value": "Field “{field}” has values above the maximum ({max_value}).",
+        "min_value": "Field “{field}” has values below the minimum ({min_value}).",
+        "overflow": "Field “{field}” has numbers too large to process.",
     }
 
     def __init__(self, **kwargs):
@@ -221,37 +216,35 @@ class IntegerField(Field):
         if self.min_value is not None:
             self.validators.append(validators.MinValueValidator(self.min_value))
 
+    def fits_int64(self, value):
+        try:
+            if self.allow_null and pd.isnull(value):
+                return True
+            np.int64(value)
+            return True
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _to_int_series(self, data):
+        if self.allow_null:
+            return pd.Series(
+                [int(np.int64(x)) if not pd.isnull(x) else None for x in data],
+                index=data.index,
+                dtype=object,
+            )
+        return data.map(np.int64)
+
     def to_internal_value(self, data):
         if data.dtype == int:
             return data
 
         try:
-            if self.allow_null:
-                data = pd.Series(
-                    [int(x) if not pd.isnull(x) else None for x in data],
-                    index=data.index,
-                    dtype=object,
-                )
-            else:
-                data = data.astype(int)
-        except ValueError:
-            self.error_manager.log_error(error=errors.NonNumericValueError(), s=data)
-            self.fail('invalid')
-
-            def is_valid_element(el):
-                try:
-                    if self.allow_null and pd.isnull(el):
-                        return True
-                    int(el)
-                    return True
-                except ValueError:
-                    return False
-            return data[data.apply(lambda x: is_valid_element(x))].dropna().astype(int)
-        except OverflowError:
-            self.error_manager.log_error(error=errors.NonNumericValueError(), s=data)
-            self.fail('overflow')
-
-        return data
+            return self._to_int_series(data)
+        except (ValueError, OverflowError) as exc:
+            valid = data.map(self.fits_int64)
+            self.error_manager.log_error(error=errors.NonNumericValueError(), s=data[~valid])
+            self.fail("overflow" if isinstance(exc, OverflowError) else "invalid")
+            return self._to_int_series(data[valid])
 
     def to_representation(self, value):
         return value
@@ -299,7 +292,7 @@ class NullBooleanField(Field):
 
 class FloatField(IntegerField):
     default_error_messages = {
-        "invalid": "Field “{field}” must contain numeric values only.",
+        "invalid": "Field “{field}” must contain a number.",
     }
 
     def to_internal_value(self, data):
@@ -339,10 +332,10 @@ class FloatField(IntegerField):
 class CharField(Field):
 
     default_error_messages = {
-        "invalid": "Field “{field}” must contain a string (text).",
-        "blank": "Field “{field}” contains an empty value. This field is required and cannot be blank.",
-        "max_length": "Field “{field}” value is too long. Maximum length: {max_length} characters.",
-        "min_length": "Field “{field}” value is too short. Minimum length: {min_length} characters.",
+        "invalid": "Field “{field}” must be a string.",
+        "blank": "Required field “{field}” is an empty string.",
+        "max_length": "Field “{field}” is longer than {max_length} characters.",
+        "min_length": "Field “{field}” is shorter than {min_length} characters.",
     }
     initial = ''
 
@@ -385,7 +378,7 @@ class CharField(Field):
 class DateField(Field):
 
     default_error_messages = {
-        "invalid": "Field “{field}” has a wrong date format. Use one of these formats: {format}.",
+        "invalid": "Field “{field}” has a wrong date format. Expected format is {format}.",
     }
 
     def __init__(self, **kwargs):
@@ -417,7 +410,7 @@ class DateField(Field):
 class DateTimeField(Field):
 
     default_error_messages = {
-        "invalid": "Field “{field}” has a wrong datetime format. Use one of these formats: {format}.",
+        "invalid": "Field “{field}” has a wrong datetime format. Expected format is {format}.",
     }
 
     def __init__(self, **kwargs):

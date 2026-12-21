@@ -104,7 +104,7 @@ class DataFrameSerializer(serializers.Serializer):
                             existing.append(item)
                     self._errors[field.field_name] = existing
                 else:
-                    self._errors[field.field_name] = field.errors
+                    self._errors[field.field_name] = list(field.errors)
                 self._human_errors[field.field_name].extend(field.human_errors or [])
 
         return ret
