@@ -44,7 +44,10 @@ class FieldValidationErrorManager:
         elif isinstance(validator, validators.MaxLengthValidator):
             result = MaxLengthError(max_value=validator.limit_value).to_dict(s)
         elif isinstance(validator, validators.UniqueTogetherValidator):
-            result = NonUniqueTogetherError(unique_together_fields=validator.limit_value).to_dict(s)
+            result = NonUniqueTogetherError(
+                unique_together_fields=validator.limit_value,
+                visible_names=list(validator.visible_names or validator.limit_value),
+            ).to_dict(s)
         else:
             raise NotImplementedError(f"Support for `{validator.__class__.__name__}` validator not implemented yet.")
         self.errors.append(result)
@@ -55,9 +58,9 @@ class NonNumericValueError(Error):
     CODE = "NON_NUMERIC_VALUE"
 
     def to_dict(self, s: Optional[pd.Series], *args: Any, **kwargs: Any) -> dict:
-        return self.form_response(
-            s=s.loc[s.apply(lambda x: not str(x).lstrip("-").replace(".", "", 1).isnumeric())].dropna()
-        )
+        if s is None:
+            return self.form_response(s=s)
+        return self.form_response(s=s.dropna())
 
 
 @dataclass
@@ -116,11 +119,22 @@ class MaxLengthError(Error):
 class NonUniqueTogetherError(Error):
     CODE = "NON_UNIQUE_TOGETHER"
     unique_together_fields: List[str]
+    visible_names: List[str] = None
 
     def to_dict(self, s: pd.DataFrame, *args: Any, **kwargs: Any) -> dict:
+        columns = list(self.unique_together_fields)
+        duplicated = s[s.duplicated(subset=columns, keep=False)]
+        keys = duplicated.loc[:, columns].drop_duplicates()
+        examples = [
+            "(" + ", ".join("NULL" if pd.isna(value) else str(value) for value in row) + ")"
+            for row in keys.head(5).itertuples(index=False, name=None)
+        ]
         return self.form_response(
-            s=s[s.duplicated(subset=self.unique_together_fields, keep=False)],
+            s=duplicated,
             unique_together_fields=self.unique_together_fields,
+            visible_names=list(self.visible_names or self.unique_together_fields),
+            examples=examples,
+            skipped=len(duplicated) - len(keys),
         )
 
 

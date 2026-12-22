@@ -1,4 +1,6 @@
 import warnings
+
+import numpy as np
 import pandas as pd
 
 from rest_framework import serializers
@@ -30,8 +32,8 @@ class NotProvided(object):
 class Field(serializers.Field):
 
     default_error_messages = {
-        'required': 'This column is required',
-        'null': 'This column cannot contain null values'
+        "required": "Required field “{field}” is missing in the data.",
+        "null": "Required field “{field}” is NULL.",
     }
 
     def __init__(self, *args, **kwargs):
@@ -40,7 +42,15 @@ class Field(serializers.Field):
         assert self.allow_null or self.replace_null is None, NOT_ALLOW_NULL_REPLACE_NULL
 
         self.error_manager = errors.FieldValidationErrorManager()
-        self._errors = set()
+        self._errors = []
+
+    @property
+    def field_name(self):
+        return getattr(self, "_field_name", None) or ""
+
+    @field_name.setter
+    def field_name(self, value):
+        self._field_name = value
 
     @property
     def errors(self):
@@ -52,12 +62,25 @@ class Field(serializers.Field):
 
     def fail(self, key, **kwargs):
         try:
-            msg = self.error_messages[key].format(**kwargs)
+            template = self.error_messages[key]
         except KeyError:
             class_name = self.__class__.__name__
             msg = MISSING_ERROR_MESSAGE.format(class_name=class_name, key=key)
+        else:
+            kwargs.setdefault("field", self.field_name)
+            msg = template.format(**kwargs)
 
-        self._errors.add(msg) if isinstance(self._errors, set) else self._errors.append(msg)
+        self._errors.append(msg)
+
+    def get_validator_message(self, validator, fallback):
+        code = getattr(validator, "code", None)
+        template = self.error_messages.get(code)
+        if not template:
+            return str(fallback)
+        return template.format(
+            field=self.field_name,
+            **{code: getattr(validator, "limit_value", "")},
+        )
 
     def to_internal_value(self, data):
         return data
@@ -132,26 +155,31 @@ class Field(serializers.Field):
                 )
                 validator.set_context(self)
 
+            exc = None
             try:
                 if getattr(validator, 'requires_context', False):
                     validator(value, self)
                 else:
                     validator(value)
-            except ValidationError as exc:
+            except ValidationError as err:
                 # If the validation error contains a mapping of fields to
                 # errors then simply raise it immediately rather than
                 # attempting to accumulate a list of errors.
-                if isinstance(exc.detail, dict):
-                    print('Raise dict Validation/fields')
-                    print(exc.detail)
+                if isinstance(err.detail, dict):
+                    print("Raise dict Validation/fields")
+                    print(err.detail)
                     raise
-                self.error_manager.log_validator_error(validator=validator, s=value)
-                value = validator.get_valid_data(value)
-                self._errors.add(exc.detail)
-            except DjangoValidationError as exc:
-                self.error_manager.log_validator_error(validator=validator, s=value)
-                value = validator.get_valid_data(value)
-                self._errors |= set(get_error_detail(exc))
+                exc = err
+                fallback = err.detail
+            except DjangoValidationError as err:
+                exc = err
+                details = get_error_detail(err)
+                fallback = details[0] if details else ""
+            finally:
+                if exc is not None:
+                    self.error_manager.log_validator_error(validator=validator, s=value)
+                    value = validator.get_valid_data(value)
+                    self._errors.append(self.get_validator_message(validator, fallback))
 
         return value
 
@@ -173,10 +201,10 @@ class _UnvalidatedField(Field):
 class IntegerField(Field):
 
     default_error_messages = {
-        'invalid': 'A valid integer values are required',
-        'max_value': 'Ensure column values are less than or equal to {max_value}',
-        'min_value': 'Ensure column values are greater than or equal to {min_value}',
-        'overflow': 'Passed values are too large'
+        "invalid": "Field “{field}” must be an integer, but contains decimals, text or other characters.",
+        "max_value": "Field “{field}” has values above the maximum ({max_value}).",
+        "min_value": "Field “{field}” has values below the minimum ({min_value}).",
+        "overflow": "Field “{field}” has numbers too large to process.",
     }
 
     def __init__(self, **kwargs):
@@ -184,47 +212,39 @@ class IntegerField(Field):
         self.min_value = kwargs.pop('min_value', None)
         super().__init__(**kwargs)
         if self.max_value is not None:
-            message = self.error_messages['max_value'].format(max_value=self.max_value)
-            self.validators.append(
-                validators.MaxValueValidator(self.max_value, message=message)
-            )
+            self.validators.append(validators.MaxValueValidator(self.max_value))
         if self.min_value is not None:
-            message = self.error_messages['min_value'].format(min_value=self.min_value)
-            self.validators.append(
-                validators.MinValueValidator(self.min_value, message=message)
+            self.validators.append(validators.MinValueValidator(self.min_value))
+
+    def fits_int64(self, value):
+        try:
+            if self.allow_null and pd.isnull(value):
+                return True
+            np.int64(value)
+            return True
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _to_int_series(self, data):
+        if self.allow_null:
+            return pd.Series(
+                [int(np.int64(x)) if not pd.isnull(x) else None for x in data],
+                index=data.index,
+                dtype=object,
             )
+        return data.map(np.int64)
 
     def to_internal_value(self, data):
         if data.dtype == int:
             return data
 
         try:
-            if self.allow_null:
-                data = pd.Series(
-                    [int(x) if not pd.isnull(x) else None for x in data],
-                    index=data.index,
-                    dtype=object,
-                )
-            else:
-                data = data.astype(int)
-        except ValueError:
-            self.error_manager.log_error(error=errors.NonNumericValueError(), s=data)
-            self.fail('invalid')
-
-            def is_valid_element(el):
-                try:
-                    if self.allow_null and pd.isnull(el):
-                        return True
-                    int(el)
-                    return True
-                except ValueError:
-                    return False
-            return data[data.apply(lambda x: is_valid_element(x))].dropna().astype(int)
-        except OverflowError:
-            self.error_manager.log_error(error=errors.NonNumericValueError(), s=data)
-            self.fail('overflow')
-
-        return data
+            return self._to_int_series(data)
+        except (ValueError, OverflowError) as exc:
+            valid = data.map(self.fits_int64)
+            self.error_manager.log_error(error=errors.NonNumericValueError(), s=data[~valid])
+            self.fail("overflow" if isinstance(exc, OverflowError) else "invalid")
+            return self._to_int_series(data[valid])
 
     def to_representation(self, value):
         return value
@@ -271,6 +291,9 @@ class NullBooleanField(Field):
 
 
 class FloatField(IntegerField):
+    default_error_messages = {
+        "invalid": "Field “{field}” must contain a number.",
+    }
 
     def to_internal_value(self, data):
         if data.dtype == float and not self.allow_null:
@@ -309,10 +332,10 @@ class FloatField(IntegerField):
 class CharField(Field):
 
     default_error_messages = {
-        'invalid': 'Not a valid string',
-        'blank': 'This column may not be blank',
-        'max_length': 'Ensure column values have no more than {max_length} characters',
-        'min_length': 'Ensure column values have at least {min_length} characters',
+        "invalid": "Field “{field}” must be a string.",
+        "blank": "Required field “{field}” is an empty string.",
+        "max_length": "Field “{field}” is longer than {max_length} characters.",
+        "min_length": "Field “{field}” is shorter than {min_length} characters.",
     }
     initial = ''
 
@@ -324,15 +347,9 @@ class CharField(Field):
         self.trim_extra = kwargs.pop('trim_extra', False)
         super().__init__(**kwargs)
         if self.max_length is not None and not self.trim_extra:
-            message = self.error_messages['max_length'].format(max_length=self.max_length)
-            self.validators.append(
-                validators.MaxLengthValidator(self.max_length, message=message)
-            )
+            self.validators.append(validators.MaxLengthValidator(self.max_length))
         if self.min_length is not None:
-            message = self.error_messages['min_length'].format(min_length=self.min_length)
-            self.validators.append(
-                validators.MinLengthValidator(self.min_length, message=message)
-            )
+            self.validators.append(validators.MinLengthValidator(self.min_length))
 
     def to_internal_value(self, data):
         if data.dtype != object:
@@ -361,7 +378,7 @@ class CharField(Field):
 class DateField(Field):
 
     default_error_messages = {
-        'invalid': 'Date values have wrong format. Use one of these formats instead: {format}',
+        "invalid": "Field “{field}” has a wrong date format. Expected format is {format}.",
     }
 
     def __init__(self, **kwargs):
@@ -393,7 +410,7 @@ class DateField(Field):
 class DateTimeField(Field):
 
     default_error_messages = {
-        'invalid': 'Datetime values have wrong format. Use one of these formats instead: {format}',
+        "invalid": "Field “{field}” has a wrong datetime format. Expected format is {format}.",
     }
 
     def __init__(self, **kwargs):
