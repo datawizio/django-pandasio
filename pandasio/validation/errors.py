@@ -126,7 +126,7 @@ class NonUniqueTogetherError(Error):
         duplicated = s[s.duplicated(subset=columns, keep=False)]
         keys = duplicated.loc[:, columns].drop_duplicates()
         examples = [
-            "(" + ", ".join("" if pd.isna(value) else str(value) for value in row) + ")"
+            "(" + ", ".join("NULL" if pd.isna(value) else str(value) for value in row) + ")"
             for row in keys.head(5).itertuples(index=False, name=None)
         ]
         return self.form_response(
